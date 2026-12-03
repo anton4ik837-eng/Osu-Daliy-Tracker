@@ -98,7 +98,7 @@ jobs:
         run: python tracker.py
 
       - name: Save history to repository
-        if: github.event_name != 'schedule' || steps.check.outputs.new_score == 'true'
+        if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *' || steps.check.outputs.new_score == 'true'
         env:
           OSU_CLIENT_ID: ${{ secrets.OSU_CLIENT_ID }}
           OSU_CLIENT_SECRET: ${{ secrets.OSU_CLIENT_SECRET }}
