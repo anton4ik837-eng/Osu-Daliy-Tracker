@@ -6,3 +6,27 @@ compatibility_date = "2026-10-29"
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[durable_objects.bindings]]
+name = "CHAT_ROOMS"
+class_name = "ChatRoom"
+
+[[durable_objects.bindings]]
+name = "COOP_BOT"
+class_name = "CoopBot"
+
+[[durable_objects.bindings]]
+name = "RATE_LIMITER"
+class_name = "RateLimiter"
+
+[[migrations]]
+tag = "v1_chat_rooms"
+new_sqlite_classes = ["ChatRoom"]
+
+[[migrations]]
+tag = "v2_coop_bot"
+new_sqlite_classes = ["CoopBot"]
+
+[[migrations]]
+tag = "v3_rate_limiter"
+new_sqlite_classes = ["RateLimiter"]

@@ -15,6 +15,10 @@ class_name = "ChatRoom"
 name = "COOP_BOT"
 class_name = "CoopBot"
 
+[[durable_objects.bindings]]
+name = "RATE_LIMITER"
+class_name = "RateLimiter"
+
 [[migrations]]
 tag = "v1_chat_rooms"
 new_sqlite_classes = ["ChatRoom"]
@@ -22,3 +26,7 @@ new_sqlite_classes = ["ChatRoom"]
 [[migrations]]
 tag = "v2_coop_bot"
 new_sqlite_classes = ["CoopBot"]
+
+[[migrations]]
+tag = "v3_rate_limiter"
+new_sqlite_classes = ["RateLimiter"]

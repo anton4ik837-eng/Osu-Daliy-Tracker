@@ -26,6 +26,7 @@ The osu! API docs currently specify `client_secret` for authorization-code excha
 3. From this directory, create the secrets:
    - `npx wrangler secret put OSU_CLIENT_ID`
    - `npx wrangler secret put OSU_CLIENT_SECRET`
+   - `npx wrangler secret put ADMIN_TOKEN` (optional; diagnostics accept this or `AI_RESEARCH_TOKEN`)
 4. Set Worker variables:
    - `OAUTH_REDIRECT_URI=https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/oauth/callback`
    - `APP_REDIRECT_URI=osudailytracker://oauth`
@@ -36,6 +37,7 @@ The client ID is not a password, but storing both values as Worker secrets simpl
 ## Endpoints
 
 - `GET /health` — health check only.
+- OAuth/Google/coop diagnostics endpoints require `Authorization: Bearer <ADMIN_TOKEN>` (or `AI_RESEARCH_TOKEN`).
 - `GET /oauth/start?state=<32-128 URL-safe random chars>` — starts authorization.
 - `GET /oauth/callback` — registered osu! callback.
 - `POST /oauth/exchange` with JSON `{"handoff":"<64 hex chars>"}` — redeems the one-time handoff.
@@ -66,7 +68,7 @@ Optional Worker variable: `GEMINI_MODEL` (defaults to `gemini-2.5-flash`).
 - Requires the user's existing osu! OAuth access token in `Authorization: Bearer ...`.
 - Revalidates the token against osu! API before accepting the request.
 - Accepts `messages` (1–12 user/assistant messages) and an optional structured `context` object.
-- Limits requests to 20 per authenticated account per hour.
+- Limits requests to 20 per authenticated account per hour. Quotas are counted in the `RATE_LIMITER` Durable Object (KV is only a fallback when the binding is missing).
 - Does not persist chat content or replay data. Do not send raw `.osr` files or identifying information.
 
 Example body:

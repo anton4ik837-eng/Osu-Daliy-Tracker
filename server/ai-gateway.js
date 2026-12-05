@@ -2,7 +2,7 @@ const MAX_BODY_BYTES = 24_000;
 const MAX_MESSAGES = 12;
 const CHAT_LIMIT_PER_HOUR = 20;
 const RESEARCH_LIMIT_PER_HOUR = 10;
-const GEMINI_REQUEST_TIMEOUT_MS = 90_000;
+const GEMINI_REQUEST_TIMEOUT_MS = 45_000;
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
 const GEMINI_THINKING_LEVEL = "MINIMAL";
 
@@ -57,7 +57,60 @@ function validateMessages(messages) {
   return clean;
 }
 
+// One Durable Object per rate-limit key: requests to the same object are
+// serialized, so concurrent requests can no longer race past the quota.
+export class RateLimiter {
+  constructor(state) { this.state = state; }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const key = String(url.searchParams.get("key") || "").slice(0, 200);
+    if (url.pathname === "/lease" || url.pathname === "/lease-set") {
+      if (!key) return Response.json({ error: "invalid_request" }, { status: 400 });
+      const ttlMs = Math.max(1000, Math.min(3_600_000, Number(url.searchParams.get("ttl")) || 60_000));
+      const storageKey = "lease:" + key;
+      const now = Date.now();
+      if (url.pathname === "/lease-set") {
+        await this.state.storage.put(storageKey, now + ttlMs);
+        return Response.json({ ok: true });
+      }
+      const until = Number(await this.state.storage.get(storageKey) || 0);
+      if (until > now) return Response.json({ ok: false, retry_after: Math.ceil((until - now) / 1000) });
+      await this.state.storage.put(storageKey, now + ttlMs);
+      return Response.json({ ok: true });
+    }
+    const limit = Math.max(1, Math.min(1000, Number(url.searchParams.get("limit")) || 0));
+    if (!key || !limit) return Response.json({ error: "invalid_request" }, { status: 400 });
+    const slot = Math.floor(Date.now() / 3_600_000);
+    const prefix = "q:" + key + ":";
+    const storageKey = prefix + slot;
+    const used = Number(await this.state.storage.get(storageKey) || 0);
+    if (used >= limit) return Response.json({ ok: false, error: "rate_limit_exceeded" });
+    await this.state.storage.put(storageKey, used + 1);
+    if (Math.random() < 0.05) {
+      try {
+        for (const [storedKey] of await this.state.storage.list({ prefix })) {
+          if (Number(storedKey.slice(prefix.length)) < slot) await this.state.storage.delete(storedKey);
+        }
+      } catch { /* cleanup is best effort */ }
+    }
+    return Response.json({ ok: true, remaining: limit - used - 1 });
+  }
+}
+
 async function enforceRateLimit(env, key, limit) {
+  if (env.RATE_LIMITER) {
+    try {
+      const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(key));
+      const target = "https://rate-limiter/check?key=" + encodeURIComponent(key) + "&limit=" + limit;
+      const response = await stub.fetch(new Request(target));
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.ok) return { ok: true, remaining: data.remaining };
+      return { ok: false, error: data.error || "rate_limit_exceeded" };
+    } catch {
+      // Fall back to KV if the limiter binding is not deployed yet.
+    }
+  }
   if (!env.OAUTH_KV) return { ok: false, error: "rate_limit_store_unavailable" };
   const slot = Math.floor(Date.now() / 3_600_000);
   const storageKey = "ai-rate:" + key + ":" + slot;

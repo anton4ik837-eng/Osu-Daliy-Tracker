@@ -26,11 +26,50 @@ export class ChatRoom {
 
   get sql() { return this.state.storage.sql; }
 
-  async fetch(request) {
+  static backupKey(roomId, seq) {
+    return "chat:msg:" + roomId + ":" + String(seq).padStart(12, "0");
+  }
+
+  // One-time migration from the old single-blob transcript. SQLite in the
+  // Durable Object is authoritative; KV keeps one key per message as backup.
+  async migrateLegacy(roomId) {
+    if (this.migrationChecked) return;
+    this.migrationChecked = true;
+    try {
+      if (await this.state.storage.get("legacy_migrated")) return;
+      const raw = await this.env.OAUTH_KV.get("chat:messages:" + roomId);
+      if (raw) {
+        let messages = [];
+        try { messages = JSON.parse(raw); } catch {}
+        if (Array.isArray(messages)) {
+          for (const item of messages) {
+            if (!item?.id) continue;
+            try {
+              this.sql.exec(
+                `INSERT OR IGNORE INTO messages (id, sender, name, avatar, body, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                item.id, String(item.sender || ""), String(item.name || ""), item.avatar || null,
+                String(item.body || ""), String(item.kind || "text"), Number(item.createdAt || Date.now())
+              );
+              const seq = Number(this.sql.exec(`SELECT seq FROM messages WHERE id = ?`, item.id).toArray()[0]?.seq || 0);
+              if (seq) await this.env.OAUTH_KV.put(ChatRoom.backupKey(roomId, seq), JSON.stringify({ ...item, seq }), { expirationTtl: 90 * 24 * 3600 });
+            } catch { /* skip a malformed legacy message */ }
+          }
+        }
+        await this.env.OAUTH_KV.delete("chat:messages:" + roomId);
+      }
+      await this.state.storage.put("legacy_migrated", true);
+    } catch {
+      this.migrationChecked = false;
+    }
+  }
+
+  async fetch(request, _env, ctx) {
+    this.ctx = ctx;
     const url = new URL(request.url);
     const sub = String(request.headers.get("x-chat-sub") || url.searchParams.get("sub") || "").trim();
     const roomId = String(request.headers.get("x-chat-room") || url.searchParams.get("room") || "").trim();
     this.roomId = roomId;
+    if (roomId) await this.migrateLegacy(roomId);
 
     if (request.headers.get("Upgrade") === "websocket") {
       if (!sub) return new Response("unauthorized", { status: 401 });
@@ -62,7 +101,7 @@ export class ChatRoom {
     if (url.pathname === "/history" && request.method === "GET") {
       if (!sub || !(await this.isMember(sub, roomId))) return Response.json({ error: "forbidden" }, { status: 403 });
       const before = Number(url.searchParams.get("before") || 0) || 0;
-      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 40) || 40));
+      const limit = Math.max(1, Math.min(300, Number(url.searchParams.get("limit") || 40) || 40));
       const rows = before
         ? [...this.sql.exec(`SELECT * FROM messages WHERE seq < ? ORDER BY seq DESC LIMIT ?`, before, limit)]
         : [...this.sql.exec(`SELECT * FROM messages ORDER BY seq DESC LIMIT ?`, limit)];
@@ -129,18 +168,15 @@ export class ChatRoom {
     }
     const message = { type: "message", id, seq, sender: sub, name, avatar, body, kind: "text", createdAt: now };
     this.broadcast(message);
-    // KV is the durable history mirror: Durable Object SQLite is still the fast
-    // realtime store, but KV guarantees the transcript survives any DO reset.
-    try {
-      const key = "chat:messages:" + this.roomId;
-      const raw = await this.env.OAUTH_KV.get(key);
-      let history = [];
-      try { history = raw ? JSON.parse(raw) : []; } catch { history = []; }
-      if (!Array.isArray(history)) history = [];
-      history.push(message);
-      await this.env.OAUTH_KV.put(key, JSON.stringify(history.slice(-300)));
-    } catch (error) {
-      this.lastError = "kv_mirror: " + String(error?.message || error);
+    // One small KV object per message backs up the SQLite transcript. No
+    // get-modify-put of a growing array on every message, with a 90-day TTL.
+    if (seq) {
+      const backup = Promise.resolve(this.env.OAUTH_KV.put(
+        ChatRoom.backupKey(this.roomId, seq),
+        JSON.stringify(message),
+        { expirationTtl: 90 * 24 * 3600 }
+      )).catch(error => { this.lastError = "kv_backup: " + String(error?.message || error); });
+      if (this.ctx?.waitUntil) this.ctx.waitUntil(backup);
     }
     this.touchRoomIndex(sub, message);
   }
@@ -166,23 +202,22 @@ export class ChatRoom {
     try {
       const members = this.listMembers().map(row => row.sub);
       if (!members.includes(senderSub)) members.push(senderSub);
-      for (const sub of members) {
-        const raw = this.env.OAUTH_KV.get("chat:rooms:" + sub);
-        Promise.resolve(raw).then(value => {
-          let rooms = [];
-          try { rooms = value ? JSON.parse(value) : []; } catch { rooms = []; }
-          const roomId = String(this.roomId || "");
-          let found = false;
-          for (const room of rooms) {
-            if (room.id !== roomId) continue;
-            found = true;
-            room.last = { body: message.body.slice(0, 120), name: message.name, createdAt: message.createdAt };
-            room.updatedAt = message.createdAt;
-            break;
-          }
-          if (found) this.env.OAUTH_KV.put("chat:rooms:" + sub, JSON.stringify(rooms));
-        }).catch(() => {});
-      }
+      const roomId = String(this.roomId || "");
+      // Keep writes attached to the request lifetime: detached promises are
+      // dropped when the Durable Object is evicted right after a message.
+      const jobs = members.map(async sub => {
+        const raw = await this.env.OAUTH_KV.get("chat:rooms:" + sub);
+        let rooms = [];
+        try { rooms = raw ? JSON.parse(raw) : []; } catch { rooms = []; }
+        if (!Array.isArray(rooms)) return;
+        const room = rooms.find(item => item && item.id === roomId);
+        if (!room) return;
+        room.last = { body: message.body.slice(0, 120), name: message.name, createdAt: message.createdAt };
+        room.updatedAt = message.createdAt;
+        await this.env.OAUTH_KV.put("chat:rooms:" + sub, JSON.stringify(rooms));
+      });
+      const done = Promise.allSettled(jobs);
+      if (this.ctx?.waitUntil) this.ctx.waitUntil(done);
     } catch { /* KV indexes are an optimisation, never critical */ }
   }
 }

@@ -1,15 +1,10 @@
 import { App } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
-import { Filesystem, Directory } from '@capacitor/filesystem';
-import { Share } from '@capacitor/share';
 import { registerPlugin } from '@capacitor/core';
 
 // Expose only the native bridge APIs needed by the static HTML frontend.
 window.NativeApp = App;
 window.NativeBrowser = Browser;
-window.NativeFilesystem = Filesystem;
-window.NativeFilesystemDirectory = Directory;
-window.NativeShare = Share;
 
 // Public Downloads log writer (Android MediaStore).
 window.NativeLogs = registerPlugin('NativeLogs');

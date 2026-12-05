@@ -480,7 +480,8 @@ function refreshReplayCollectionButtons(){
   button.textContent=remaining>0?base+' ('+Math.ceil(remaining/1000)+' с)':base;
  }
 }
-setInterval(refreshReplayCollectionButtons,1000);
+setInterval(()=>{if(!document.hidden)refreshReplayCollectionButtons()},5000);
+document.addEventListener('visibilitychange',refreshReplayCollectionButtons);
 async function runReplayCollection(type='recent',options={}){
  const currentSession=window.__osuOAuthSession;
  if(!currentSession?.refreshToken||replayCollectionInFlight||!$('replayConsentToggle').checked)return;
@@ -862,7 +863,7 @@ initThemeSettings();
 initSettingsOverlay();
 googleAutoLoad();
 googleAutoStart();
-checkForUpdates(true);
+if('requestIdleCallback' in window)requestIdleCallback(()=>checkForUpdates(true),{timeout:5000});else setTimeout(()=>checkForUpdates(true),3000);
 restoreOAuthSession();
 $('googleLoginButton')?.addEventListener('click',startGoogleOAuth);
 $('googlePullButton')?.addEventListener('click',()=>googlePull().catch(error=>{const status=$('googleStatus');if(status)status.textContent='Не удалось загрузить: '+error.message}));
@@ -875,7 +876,6 @@ $('profileSaveButton')?.addEventListener('click',saveAccountProfile);
 $('profileResetAvatarButton')?.addEventListener('click',()=>{if(!accountProfile)return;accountProfile.avatar=null;renderAccountProfile();$('profileEditorStatus').textContent='Аватарка будет удалена после сохранения.'});
 $('profileOverlay')?.addEventListener('click',e=>{if(e.target===$('profileOverlay'))closeProfileEditor()});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('profileOverlay')?.classList.contains('hidden'))closeProfileEditor()});
-initGoogleSync();
 renderAccountProfile();
 if(new URLSearchParams(location.search).has('rooms'))setTimeout(()=>{setAuthStatus('Подключаем osu! с правом создания комнат…');startOAuth()},400);
 try{const pending=sessionStorage.getItem(GOOGLE_LOGIN_ID_KEY);if(pending&&/^[a-f0-9]{16,64}$/i.test(pending))googlePollStart(pending)}catch{}

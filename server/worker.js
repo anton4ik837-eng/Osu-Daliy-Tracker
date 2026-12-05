@@ -1,6 +1,7 @@
 import { handleAiChat, handleAiResearch } from "./ai-gateway.js";
 export { ChatRoom } from "./chat-room.js";
 export { CoopBot } from "./coop-bot.js";
+export { RateLimiter } from "./ai-gateway.js";
 import { makeRoom, invitePlayer, invokeReferee, makeRoomPersistent } from "./referee-hub.js";
 
 const JSON_HEADERS = {
@@ -19,6 +20,7 @@ function json(data, status = 200) {
       "access-control-allow-origin": "*",
       "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
       "access-control-allow-headers": "content-type, authorization",
+      "access-control-max-age": "86400",
     },
   });
 }
@@ -35,6 +37,26 @@ function validState(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{32,128}$/.test(value);
 }
 
+function constantTimeEqual(left, right) {
+  const a = new TextEncoder().encode(String(left));
+  const b = new TextEncoder().encode(String(right));
+  if (a.length !== b.length) return false;
+  let difference = 0;
+  for (let index = 0; index < a.length; index++) difference |= a[index] ^ b[index];
+  return difference === 0;
+}
+
+// Diagnostics write to KV or call upstream providers. Keep them admin-only so
+// anonymous traffic cannot burn the Worker's request/subrequest budget.
+function requireAdmin(request, env) {
+  const supplied = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  if (!supplied) return false;
+  const admin = String(env.ADMIN_TOKEN || "").trim();
+  const research = String(env.AI_RESEARCH_TOKEN || "").trim();
+  return (Boolean(admin) && constantTimeEqual(supplied, admin))
+    || (Boolean(research) && constantTimeEqual(supplied, research));
+}
+
 
 function apiJson(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -44,12 +66,92 @@ function apiJson(data, status = 200) {
       "access-control-allow-origin": "*",
       "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
       "access-control-allow-headers": "content-type, authorization",
+      "access-control-max-age": "86400",
     },
   });
 }
 
 
-async function waitForApiBudget() { await new Promise(resolve => setTimeout(resolve, 1050)); }
+// osu! exposes its rate-limit headers. Wait only when the budget is nearly
+// exhausted instead of sleeping a fixed second before every request.
+async function respectOsuBudget(response) {
+  const remaining = Number(response?.headers?.get?.("x-ratelimit-remaining"));
+  const resetRaw = Number(response?.headers?.get?.("x-ratelimit-reset"));
+  if (!Number.isFinite(remaining) || !Number.isFinite(resetRaw)) {
+    await new Promise(resolve => setTimeout(resolve, 200));
+    return;
+  }
+  const resetMs = resetRaw > 1e12 ? resetRaw : resetRaw * 1000;
+  const waitMs = resetMs - Date.now();
+  if (remaining <= 2 && waitMs > 0 && waitMs < 15000) {
+    await new Promise(resolve => setTimeout(resolve, waitMs + 50));
+  }
+}
+
+async function setSyncLease(env, userId, type, ttlMs) {
+  if (!env.RATE_LIMITER) return;
+  try {
+    const key = encodeURIComponent(userId + ":" + type);
+    const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName("sync:" + userId + ":" + type));
+    await stub.fetch(new Request("https://rate-limiter/lease-set?key=" + key + "&ttl=" + Math.ceil(ttlMs)));
+  } catch { /* the KV cooldown fallback still applies */ }
+}
+
+// Durable Object history is primary; KV stores one key per message as a backup.
+// Reading only the requested page avoids loading a growing transcript blob.
+async function readKvMessageHistory(env, roomId, before, limit) {
+  const prefix = "chat:msg:" + roomId + ":";
+  const items = [];
+  let cursor;
+  do {
+    const page = await env.OAUTH_KV.list({ prefix, limit: 100, ...(cursor ? { cursor } : {}) });
+    for (const key of page.keys) {
+      const seq = Number(key.name.slice(prefix.length));
+      if (before && Number.isFinite(seq) && seq >= before) continue;
+      const raw = await env.OAUTH_KV.get(key.name);
+      if (!raw) continue;
+      try {
+        const item = JSON.parse(raw);
+        if (item?.id) items.push(item);
+      } catch { /* skip a corrupt backup entry */ }
+      if (items.length >= limit) break;
+    }
+    if (page.list_complete || items.length >= limit) break;
+    cursor = page.cursor;
+  } while (cursor);
+  return items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).slice(-limit);
+}
+
+// Public, non-user-specific upstream responses are identical for every client.
+// Keep them in the edge cache so N concurrent players cause one upstream call.
+const PUBLIC_CACHE_TTL_SECONDS = 300;
+const JSON_FETCH_TIMEOUT_MS = 20_000;
+const BINARY_FETCH_TIMEOUT_MS = 60_000;
+
+async function cachedUpstreamJson(cacheKey, loader, ttlSeconds = PUBLIC_CACHE_TTL_SECONDS) {
+  const cache = caches?.default;
+  const key = new Request("https://cache.local/" + cacheKey, { method: "GET" });
+  try {
+    const hit = await cache?.match(key);
+    if (hit) {
+      const data = await hit.json();
+      if (data && typeof data === "object") return data;
+    }
+  } catch { /* a corrupt cache entry must not fail the endpoint */ }
+  const data = await loader();
+  try {
+    const response = new Response(JSON.stringify(data), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "public, max-age=" + ttlSeconds,
+        "x-content-type-options": "nosniff",
+      },
+    });
+    await cache?.put(key, response.clone());
+  } catch { /* Cache API is an optimisation, not a requirement */ }
+  return data;
+}
 
 function osuRetryAfterSeconds(response, fallback = 60) {
   const raw = Number(response.headers.get("retry-after"));
@@ -143,6 +245,8 @@ async function uploadAnonymizedReplay(env, path, bytes) {
     "x-github-api-version": "2022-11-28"
   };
   let targetPath = path;
+  // Encoding a replay can be expensive; do it once instead of on every 409 retry.
+  const content = bytesToBase64(bytes);
 
   for (let attempt = 0; attempt < 8; attempt++) {
     const endpoint = "https://api.github.com/repos/anton4ik837-eng/Osu-Replay-Dataset/contents/"
@@ -152,9 +256,10 @@ async function uploadAnonymizedReplay(env, path, bytes) {
       headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({
         message: "Add anonymized opt-in replay",
-        content: bytesToBase64(bytes),
+        content,
         branch: "main"
-      })
+      }),
+      signal: AbortSignal.timeout(BINARY_FETCH_TIMEOUT_MS),
     });
     const payload = await response.json().catch(() => ({}));
     if (response.ok && payload.content?.sha) {
@@ -164,7 +269,7 @@ async function uploadAnonymizedReplay(env, path, bytes) {
       throw new Error("dataset_upload_failed_" + response.status);
     }
 
-    const existingResponse = await fetch(endpoint, { headers });
+    const existingResponse = await fetch(endpoint, { headers, signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) });
     const existing = await existingResponse.json().catch(() => ({}));
     if (existingResponse.ok && existing?.sha) {
       if (existing.sha === expectedSha) {
@@ -195,7 +300,8 @@ async function getNextReplaySequence(env, directory, prefix) {
       authorization: "Bearer " + token,
       "user-agent": "OsuDailyTracker-ReplaySync",
       "x-github-api-version": "2022-11-28"
-    }
+    },
+    signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS),
   });
   const entries = await response.json().catch(() => null);
   if (!response.ok || !Array.isArray(entries)) {
@@ -245,6 +351,40 @@ async function getPublicApiToken(env) {
   return tokens.access_token;
 }
 
+// Cache the user's own profile by a hash of the OAuth token (never the raw
+// token) so consecutive authenticated calls cost one osu! request instead of two.
+async function tokenFingerprint(token) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(token))));
+  return Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function cachedTokenProfile(token, mode, headers) {
+  const fingerprint = await tokenFingerprint(token);
+  return cachedUpstreamJson("osu-me-profile:" + fingerprint + ":" + mode, async () => {
+    const response = await fetch("https://osu.ppy.sh/api/v2/me/" + mode, {
+      headers,
+      signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.id) {
+      const error = new Error(payload.error || "osu_profile_request_failed");
+      error.status = response.status === 401 ? 401 : 502;
+      error.payload = payload;
+      throw error;
+    }
+    return payload;
+  }, 60);
+}
+
+async function requirePublicToken(env) {
+  try { return await getPublicApiToken(env); }
+  catch (error) {
+    const failure = new Error(error?.message || "osu_api_unavailable");
+    failure.status = 503;
+    throw failure;
+  }
+}
+
 // Single retry for transient osu! rate limits / server hiccups.
 async function fetchOsuWithRetry(url, options, label) {
   let response = await fetch(url, options);
@@ -266,7 +406,7 @@ export default {
           "access-control-allow-origin": "*",
           "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
           "access-control-allow-headers": "content-type, authorization",
-          "access-control-max-age": "600",
+      "access-control-max-age": "86400",
         },
       });
     }
@@ -286,36 +426,62 @@ export default {
       const beatmapId = url.pathname.match(/^\/api\/beatmaps\/([0-9]+)\/difficulty$/)[1];
       const modsRaw = Number.parseInt(url.searchParams.get("mods") || "0", 10);
       const mods = Number.isFinite(modsRaw) && modsRaw >= 0 ? modsRaw : 0;
-      let token;
-      try { token = await getPublicApiToken(env); }
-      catch (error) { return apiJson({ error: error.message || "osu_api_unavailable" }, 503); }
       const rulesetRaw = Number.parseInt(url.searchParams.get("ruleset_id") || "0", 10);
       const rulesetId = Number.isFinite(rulesetRaw) && rulesetRaw >= 0 ? rulesetRaw : 0;
-      const apiUrl = "https://osu.ppy.sh/api/v2/beatmaps/" + encodeURIComponent(beatmapId) + "/attributes";
-      const headers = { accept: "application/json", "content-type": "application/json", "x-api-version": "20220705", authorization: "Bearer " + token };
-      const response = await fetchOsuWithRetry(apiUrl, { method: "POST", headers, body: JSON.stringify({ mods, ruleset_id: rulesetId }) }, "difficulty_attributes");
-      const payload = await response.json().catch(() => null);
-      if (!response.ok || !payload?.attributes) {
-        return apiJson({ error: "difficulty_lookup_failed", upstream_status: response.status }, response.status === 404 ? 404 : 502);
+      try {
+        const result = await cachedUpstreamJson("osu-difficulty:" + beatmapId + ":" + mods + ":" + rulesetId, async () => {
+          let token;
+          try { token = await getPublicApiToken(env); }
+          catch (error) {
+            const failure = new Error(error?.message || "osu_api_unavailable");
+            failure.status = 503;
+            throw failure;
+          }
+          const apiUrl = "https://osu.ppy.sh/api/v2/beatmaps/" + encodeURIComponent(beatmapId) + "/attributes";
+          const headers = { accept: "application/json", "content-type": "application/json", "x-api-version": "20220705", authorization: "Bearer " + token };
+          const response = await fetchOsuWithRetry(apiUrl, { method: "POST", headers, body: JSON.stringify({ mods, ruleset_id: rulesetId }), signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) }, "difficulty_attributes");
+          const payload = await response.json().catch(() => null);
+          if (!response.ok || !payload?.attributes) {
+            const failure = new Error("difficulty_lookup_failed");
+            failure.status = response.status === 404 ? 404 : 502;
+            throw failure;
+          }
+          const attributes = payload.attributes;
+          const rating = Number(attributes.star_rating ?? attributes.difficulty_rating ?? attributes.stars);
+          return {
+            beatmap_id: beatmapId,
+            mods,
+            ruleset_id: rulesetId,
+            difficulty_rating: Number.isFinite(rating) ? rating : null,
+            attributes,
+            diagnostics: { endpoint: "POST /api/v2/beatmaps/{beatmap}/attributes", upstream_status: response.status },
+          };
+        }, 3600);
+        return apiJson(result);
+      } catch (error) {
+        const status = Number(error?.status) || 503;
+        return apiJson({ error: error?.message || "osu_api_unavailable" }, status);
       }
-      const attributes = payload.attributes;
-      const rating = Number(attributes.star_rating ?? attributes.difficulty_rating ?? attributes.stars);
-      return apiJson({ beatmap_id: beatmapId, mods, ruleset_id: rulesetId, difficulty_rating: Number.isFinite(rating) ? rating : null, attributes, diagnostics: { endpoint: "POST /api/v2/beatmaps/{beatmap}/attributes", upstream_status: response.status } });
     }
 
     if (url.pathname === "/health" && request.method === "GET") {
-      return json({ ok: true, service: "osu-daily-tracker-oauth", version: 59, deploy_marker: "coop-kv-usage-fix-2026-11-26", dataset_upload_configured: Boolean(env.DATASET_GITHUB_TOKEN), consent_store_configured: Boolean(env.OAUTH_KV), gemini_configured: Boolean(env.GEMINI_API_KEY), gemini_model: "gemini-3.5-flash-lite", gemini_thinking_level: "MINIMAL", gemini_timeout_ms: 90000, ai_research_configured: Boolean(env.AI_RESEARCH_TOKEN) });
+      return json({ ok: true, service: "osu-daily-tracker-oauth", version: 64, deploy_marker: "admin-guards-and-token-cache-2026-12-05", dataset_upload_configured: Boolean(env.DATASET_GITHUB_TOKEN), consent_store_configured: Boolean(env.OAUTH_KV), gemini_configured: Boolean(env.GEMINI_API_KEY), gemini_model: "gemini-3.5-flash-lite", gemini_thinking_level: "MINIMAL", gemini_timeout_ms: 45000, ai_research_configured: Boolean(env.AI_RESEARCH_TOKEN) });
     }
 
     // Proxy GitHub Releases so the in-app update check works even when the device
     // cannot reach api.github.com directly (common on mobile/captive networks).
     if (url.pathname === "/api/releases" && request.method === "GET") {
       try {
-        const upstream = await fetch("https://api.github.com/repos/anton4ik837-eng/Osu-Daliy-Tracker/releases?per_page=15", {
-          headers: { accept: "application/vnd.github+json", "user-agent": "osu-daily-tracker" },
+        const releases = await cachedUpstreamJson("github-releases-v1", async () => {
+          const upstream = await fetch("https://api.github.com/repos/anton4ik837-eng/Osu-Daliy-Tracker/releases?per_page=15", {
+            headers: { accept: "application/vnd.github+json", "user-agent": "osu-daily-tracker" },
+            signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS),
+          });
+          if (!upstream.ok) throw new Error("github_http_" + upstream.status);
+          const data = await upstream.json();
+          if (!Array.isArray(data)) throw new Error("github_invalid_response");
+          return data;
         });
-        if (!upstream.ok) return apiJson({ error: "github_http_" + upstream.status }, 502);
-        const releases = await upstream.json();
         return new Response(JSON.stringify(releases), { status: 200, headers: { ...JSON_HEADERS, "access-control-allow-origin": "*" } });
       } catch (error) {
         return apiJson({ error: "github_unreachable", details: String(error?.message || error) }, 502);
@@ -327,15 +493,33 @@ export default {
     if (url.pathname === "/api/me/beatmapset-by-checksum" && request.method === "GET") {
       const checksum = String(url.searchParams.get("checksum") || "").trim().toLowerCase();
       if (!/^[a-f0-9]{32}$/.test(checksum)) return apiJson({ error: "invalid_beatmap_checksum" }, 400);
+      let beatmap;
+      try {
+        beatmap = await cachedUpstreamJson("osu-beatmap-checksum:" + checksum, async () => {
+          const token = await getPublicApiToken(env);
+          const headers = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + token };
+          const lookup = await fetch("https://osu.ppy.sh/api/v2/beatmaps/lookup?checksum=" + encodeURIComponent(checksum), {
+            headers,
+            signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS),
+          });
+          const data = await lookup.json().catch(() => ({}));
+          if (!lookup.ok || !data.id || !data.beatmapset_id) {
+            const error = new Error("beatmap_lookup_failed");
+            error.upstreamStatus = lookup.status === 404 ? 404 : 502;
+            throw error;
+          }
+          return data;
+        }, 3600);
+      } catch (error) {
+        if (String(error?.message || "").includes("osu_api_unavailable")) {
+          return apiJson({ error: "osu_api_unavailable" }, 503);
+        }
+        const status = error?.upstreamStatus === 404 ? 404 : 502;
+        return apiJson({ error: "beatmap_lookup_failed", upstream_status: status }, status);
+      }
       let token;
       try { token = await getPublicApiToken(env); }
       catch (error) { return apiJson({ error: error.message || "osu_api_unavailable" }, 503); }
-      const headers = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + token };
-      const lookup = await fetch("https://osu.ppy.sh/api/v2/beatmaps/lookup?checksum=" + encodeURIComponent(checksum), { headers });
-      const beatmap = await lookup.json().catch(() => ({}));
-      if (!lookup.ok || !beatmap.id || !beatmap.beatmapset_id) {
-        return apiJson({ error: "beatmap_lookup_failed", upstream_status: lookup.status }, lookup.status === 404 ? 404 : 502);
-      }
       // osu.ppy.sh may return an HTML challenge to server-side Workers instead of the .osz.
       // Try the official endpoint first, then public osu! beatmap mirrors.
       const candidates = [
@@ -348,7 +532,11 @@ export default {
       const attempts = [];
       for (const candidate of candidates) {
         try {
-          const response = await fetch(candidate.url, { headers: candidate.headers, redirect: "follow" });
+          const response = await fetch(candidate.url, {
+            headers: candidate.headers,
+            redirect: "follow",
+            signal: AbortSignal.timeout(BINARY_FETCH_TIMEOUT_MS),
+          });
           const type = response.headers.get("content-type") || "";
           if (!response.ok) {
             attempts.push({ host: new URL(candidate.url).host, status: response.status, content_type: type });
@@ -394,9 +582,11 @@ export default {
       const scoreType = url.searchParams.get("type") || "recent";
       if (scoreType !== "recent" && scoreType !== "best") return apiJson({ error: "invalid_score_type" }, 400);
       const headers = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + match[1] };
-      const meResponse = await fetch("https://osu.ppy.sh/api/v2/me/" + mode, { headers });
-      const me = await meResponse.json().catch(() => ({}));
-      if (!meResponse.ok || !me.id) return apiJson({ error: me.error || "osu_profile_request_failed", status: meResponse.status }, meResponse.status === 401 ? 401 : 502);
+      let me;
+      try { me = await cachedTokenProfile(match[1], mode, headers); }
+      catch (error) {
+        return apiJson({ error: error?.payload?.error || "osu_profile_request_failed", status: error?.status }, error?.status || 502);
+      }
       const scoresUrl = new URL("https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(me.id) + "/scores/" + scoreType);
       scoresUrl.searchParams.set("mode", mode);
       scoresUrl.searchParams.set("limit", String(limit));
@@ -404,23 +594,40 @@ export default {
       const offset = Number.isFinite(offsetRaw) ? Math.min(1000, Math.max(0, offsetRaw)) : 0;
       if (offset > 0) scoresUrl.searchParams.set("offset", String(offset));
       if (scoreType === "recent") scoresUrl.searchParams.set("include_fails", "1");
-      const response = await fetch(scoresUrl, { headers });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) return apiJson({ error: (payload && payload.error) || "osu_scores_failed", stage: scoreType + "_scores", upstream_status: response.status }, response.status === 401 ? 401 : 502);
-      if (!Array.isArray(payload)) {
+      let result;
+      try {
+        const fingerprint = await tokenFingerprint(match[1]);
+        result = await cachedUpstreamJson("osu-me-scores:" + fingerprint + ":" + scoreType + ":" + mode + ":" + limit + ":" + offset, async () => {
+          const response = await fetch(scoresUrl, { headers, signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) });
+          const payload = await response.json().catch(() => null);
+          if (!response.ok) {
+            const failure = new Error((payload && payload.error) || "osu_scores_failed");
+            failure.status = response.status === 401 ? 401 : 502;
+            throw failure;
+          }
+          if (!Array.isArray(payload)) {
+            const failure = new Error("osu_scores_unexpected_response");
+            failure.status = 502;
+            failure.detail = payload;
+            throw failure;
+          }
+          return { payload, status: response.status };
+        }, 10);
+      } catch (error) {
+        const status = Number(error?.status) || 502;
         return apiJson({
-          error: "osu_scores_unexpected_response",
+          error: error?.message || "osu_scores_failed",
           stage: scoreType + "_scores",
-          upstream_status: response.status,
-          response_type: payload === null ? "invalid_json" : typeof payload,
-          response_keys: payload && typeof payload === "object" ? Object.keys(payload).slice(0, 10) : [],
-          user: { id: me.id, username: me.username }
-        }, 502);
+          upstream_status: status,
+          response_type: error?.detail === null ? "invalid_json" : typeof error?.detail,
+          response_keys: error?.detail && typeof error.detail === "object" ? Object.keys(error.detail).slice(0, 10) : [],
+          user: { id: me.id, username: me.username },
+        }, status);
       }
       return apiJson({
         user: { id: me.id, username: me.username },
-        scores: payload,
-        diagnostics: { endpoint: "/api/v2/users/{id}/scores/" + scoreType, type: scoreType, mode, limit, offset, include_fails: scoreType === "recent" ? 1 : null, upstream_status: response.status, returned_count: payload.length }
+        scores: result.payload,
+        diagnostics: { endpoint: "/api/v2/users/{id}/scores/" + scoreType, type: scoreType, mode, limit, offset, include_fails: scoreType === "recent" ? 1 : null, upstream_status: result.status, returned_count: result.payload.length }
       });
     }
 
@@ -434,9 +641,11 @@ export default {
       const mode = validMode(url.searchParams.get("mode") || "osu");
       if (!mode) return apiJson({ error: "invalid_mode" }, 400);
       const headers = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + match[1] };
-      const meResponse = await fetch("https://osu.ppy.sh/api/v2/me/" + mode, { headers });
-      const me = await meResponse.json().catch(() => ({}));
-      if (!meResponse.ok || !me.id) return apiJson({ error: me.error || "osu_profile_request_failed", status: meResponse.status }, meResponse.status === 401 ? 401 : 502);
+      let me;
+      try { me = await cachedTokenProfile(match[1], mode, headers); }
+      catch (error) {
+        return apiJson({ error: error?.message || "osu_profile_request_failed", status: error?.status }, error?.status || 502);
+      }
       // osu! API v2 single-score lookup is /api/v2/scores/{score_id}; the ruleset-qualified
       // route is not valid for this lookup and returns 404 even for real scores.
       // Look up the exact score by ID instead of searching only the latest 50 plays.
@@ -508,36 +717,59 @@ export default {
       const limit = Number.isFinite(limitRaw) ? Math.min(50, Math.max(1, limitRaw)) : 20;
       const offsetRaw = Number.parseInt(url.searchParams.get("offset") || "0", 10);
       const offset = Number.isFinite(offsetRaw) ? Math.min(1000, Math.max(0, offsetRaw)) : 0;
-      let token;
-      try { token = await getPublicApiToken(env); }
-      catch (error) { return apiJson({ error: error.message || "osu_api_unavailable" }, 503); }
       // osu! API v2 requires an @ prefix for username lookup; numeric ids pass through.
       const resolvedUser = /^[0-9]+$/.test(user) ? user : "@" + user;
-      const headers = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + token };
-      const profileUrl = "https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(resolvedUser) + "/" + mode;
-      const profileResponse = await fetchOsuWithRetry(profileUrl, { headers }, "profile");
-      const profile = await profileResponse.json().catch(() => ({}));
-      if (!profileResponse.ok || !profile.id) {
-        return apiJson({ error: profile.error || "osu_user_not_found", stage: "user_lookup", upstream_status: profileResponse.status }, profileResponse.status === 404 ? 404 : 502);
+      let profile, result;
+      try {
+        profile = await cachedUpstreamJson("osu-user-resolve:" + encodeURIComponent(resolvedUser) + ":" + mode, async () => {
+          const token = await requirePublicToken(env);
+          const headers = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + token };
+          const profileUrl = "https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(resolvedUser) + "/" + mode;
+          const response = await fetchOsuWithRetry(profileUrl, { headers, signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) }, "profile");
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok || !data.id) {
+            const failure = new Error(data.error || "osu_user_not_found");
+            failure.status = response.status === 404 ? 404 : 502;
+            throw failure;
+          }
+          return { id: data.id, username: data.username };
+        }, 60);
+      } catch (error) {
+        const status = Number(error?.status) || 503;
+        return apiJson({ error: error?.message || "osu_user_not_found", stage: "user_lookup", upstream_status: status }, status);
       }
-      // The scores route does not accept the @username form, so use the resolved id.
-      const scoresUrl = new URL("https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(profile.id) + "/scores/" + scoreType);
-      scoresUrl.searchParams.set("mode", mode);
-      scoresUrl.searchParams.set("limit", String(limit));
-      if (offset > 0) scoresUrl.searchParams.set("offset", String(offset));
-      if (scoreType === "recent") scoresUrl.searchParams.set("include_fails", "1");
-      const response = await fetchOsuWithRetry(scoresUrl, { headers }, "scores");
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        return apiJson({ error: (payload && payload.error) || "osu_scores_failed", stage: scoreType + "_scores", upstream_status: response.status }, response.status === 404 ? 404 : 502);
-      }
-      if (!Array.isArray(payload)) {
-        return apiJson({ error: "osu_scores_unexpected_response", stage: scoreType + "_scores", upstream_status: response.status }, 502);
+      try {
+        result = await cachedUpstreamJson("osu-user-scores:" + profile.id + ":" + scoreType + ":" + mode + ":" + limit + ":" + offset, async () => {
+          const token = await requirePublicToken(env);
+          const headers = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + token };
+          // The scores route does not accept the @username form, so use the resolved id.
+          const scoresUrl = new URL("https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(profile.id) + "/scores/" + scoreType);
+          scoresUrl.searchParams.set("mode", mode);
+          scoresUrl.searchParams.set("limit", String(limit));
+          if (offset > 0) scoresUrl.searchParams.set("offset", String(offset));
+          if (scoreType === "recent") scoresUrl.searchParams.set("include_fails", "1");
+          const response = await fetchOsuWithRetry(scoresUrl, { headers, signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) }, "scores");
+          const payload = await response.json().catch(() => null);
+          if (!response.ok) {
+            const failure = new Error((payload && payload.error) || "osu_scores_failed");
+            failure.status = response.status === 404 ? 404 : 502;
+            throw failure;
+          }
+          if (!Array.isArray(payload)) {
+            const failure = new Error("osu_scores_unexpected_response");
+            failure.status = 502;
+            throw failure;
+          }
+          return { payload, status: response.status };
+        }, 20);
+      } catch (error) {
+        const status = Number(error?.status) || 503;
+        return apiJson({ error: error?.message || "osu_scores_failed", stage: scoreType + "_scores", upstream_status: status }, status);
       }
       return apiJson({
-        user: { id: profile.id, username: profile.username },
-        scores: payload,
-        diagnostics: { endpoint: "/api/v2/users/{user}/scores/" + scoreType, type: scoreType, mode, limit, offset, include_fails: scoreType === "recent" ? 1 : null, upstream_status: response.status, returned_count: payload.length }
+        user: profile,
+        scores: result.payload,
+        diagnostics: { endpoint: "/api/v2/users/{user}/scores/" + scoreType, type: scoreType, mode, limit, offset, include_fails: scoreType === "recent" ? 1 : null, upstream_status: result.status, returned_count: result.payload.length }
       });
     }
 
@@ -578,7 +810,8 @@ export default {
       }
       return new Response(download.body, { status: 200, headers: {
         "access-control-allow-origin": "*", "access-control-allow-methods": "GET, OPTIONS",
-        "access-control-allow-headers": "content-type, authorization", "cache-control": "no-store",
+        "access-control-allow-headers": "content-type, authorization",
+      "access-control-max-age": "86400", "cache-control": "no-store",
         "content-type": "application/octet-stream",
         "content-disposition": 'attachment; filename="osu-score-' + scoreId + '.osr"',
         "x-content-type-options": "nosniff"
@@ -709,7 +942,8 @@ export default {
     }
 
     // Upload the authenticated participant's own replays after explicit opt-in.
-    // Best and recent are independent resumable queues. Each invocation handles at most 5 files.
+    // Best and recent are independent resumable queues. Keep each invocation small:
+    // one batch must stay well below the Workers free-plan subrequest budget.
     if (url.pathname === "/api/me/replay-sync" && request.method === "POST") {
       const auth = request.headers.get("authorization") || "";
       const match = auth.match(/^Bearer\s+(.+)$/i);
@@ -719,7 +953,7 @@ export default {
       const type = url.searchParams.get("type") || "recent";
       if (type !== "best" && type !== "recent") return apiJson({ error: "invalid_score_type" }, 400);
       const userHeaders = { accept: "application/json", "x-api-version": "20220705", authorization: "Bearer " + match[1] };
-      const profileResponse = await fetch("https://osu.ppy.sh/api/v2/me/osu", { headers: userHeaders });
+      const profileResponse = await fetch("https://osu.ppy.sh/api/v2/me/osu", { headers: userHeaders, signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) });
       const profile = await profileResponse.json().catch(() => ({}));
       if (!profileResponse.ok || !profile.id) return apiJson({ error: "osu_profile_request_failed" }, profileResponse.status === 401 ? 401 : 502);
       const userId = String(profile.id), consentKey = "replay-consent:" + userId;
@@ -730,29 +964,45 @@ export default {
       const dailyKey = "replay-sync-count:" + userId + ":" + day;
       let dailyUploaded = Number(await env.OAUTH_KV.get(dailyKey) || 0);
       const nextDay = new Date(Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1));
-      const dailyLimit = 600, batchLimit = 30;
+      const dailyLimit = 600, batchLimit = 10;
       if (dailyUploaded >= dailyLimit) return apiJson({ ok: true, skipped: "daily_limit", daily_uploaded: dailyUploaded, daily_limit: dailyLimit, uploaded: 0, next_sync_at: nextDay.toISOString() });
       const cooldownKey = "replay-sync-cooldown:" + userId + ":" + type;
-      const cooldownUntil = Number(await env.OAUTH_KV.get(cooldownKey) || 0);
-      if (cooldownUntil > now) {
-        return apiJson({ error: "replay_sync_cooldown", retry_after: Math.max(1, Math.ceil((cooldownUntil - now) / 1000)) }, 429);
+      // A Durable Object lease is atomic: two parallel syncs from one account
+      // can no longer both pass the KV read-modify-write cooldown check.
+      let leaseActive = false;
+      if (env.RATE_LIMITER) {
+        try {
+          const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName("sync:" + userId + ":" + type));
+          const response = await stub.fetch(new Request("https://rate-limiter/lease?key=" + encodeURIComponent(userId + ":" + type) + "&ttl=60000"));
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok || !data.ok) {
+            return apiJson({ error: "replay_sync_cooldown", retry_after: Number(data.retry_after) || 60 }, 429);
+          }
+          leaseActive = true;
+        } catch { /* KV cooldown remains as a fallback */ }
       }
-      await env.OAUTH_KV.put(cooldownKey, String(now + 60000), { expirationTtl: 60 });
+      if (!leaseActive) {
+        const cooldownUntil = Number(await env.OAUTH_KV.get(cooldownKey) || 0);
+        if (cooldownUntil > now) {
+          return apiJson({ error: "replay_sync_cooldown", retry_after: Math.max(1, Math.ceil((cooldownUntil - now) / 1000)) }, 429);
+        }
+        await env.OAUTH_KV.put(cooldownKey, String(now + 60000), { expirationTtl: 60 });
+      }
       const participantId = String(consent.participant_id || "anonymous").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "anonymous";
       const uploaded = [], skipped = { already_present: 0, unavailable: 0 };
       let apiCalls = 1, processed = 0, complete = true;
 
-      // Detect modes the account actually plays. If both are present, allocate
-      // half of this 30-score session to each; otherwise use all 30 for one mode.
+      // Detect modes the account actually plays. If both are present, split the
+      // batch between them; otherwise use the whole batch for one mode.
       const modeAvailability = { osu: Number(profile.statistics?.play_count || 0) > 0, mania: false };
-      const maniaProfileResponse = await fetch("https://osu.ppy.sh/api/v2/me/mania", { headers: userHeaders });
+      const maniaProfileResponse = await fetch("https://osu.ppy.sh/api/v2/me/mania", { headers: userHeaders, signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) });
       apiCalls++;
       if (maniaProfileResponse.ok) {
         const maniaProfile = await maniaProfileResponse.json().catch(() => ({}));
         modeAvailability.mania = Number(maniaProfile.statistics?.play_count || 0) > 0;
       }
       const activeModes = ["osu", "mania"].filter(mode => modeAvailability[mode]);
-      const perModeLimit = activeModes.length > 1 ? 15 : 30;
+      const perModeLimit = activeModes.length > 1 ? 5 : 10;
 
       for (const mode of ["osu", "mania"]) {
         if (!modeAvailability[mode]) continue;
@@ -766,16 +1016,19 @@ export default {
         if (!queue || !Array.isArray(queue.scores) || queue.target !== target) queue = { offset: 0, index: 0, target, scores: [] };
         if (queue.offset >= target && queue.index >= queue.scores.length) continue;
         if (queue.index >= queue.scores.length) {
-          await waitForApiBudget();
           const scoresUrl = new URL("https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(userId) + "/scores/" + type);
           scoresUrl.searchParams.set("mode", mode);
           scoresUrl.searchParams.set("limit", "50");
           scoresUrl.searchParams.set("offset", String(queue.offset));
           if (type === "recent") scoresUrl.searchParams.set("include_fails", "1");
-          const scoresResponse = await fetch(scoresUrl, { headers: userHeaders }); apiCalls++;
+          const scoresResponse = await fetch(scoresUrl, { headers: userHeaders, signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS) }); apiCalls++;
+          await respectOsuBudget(scoresResponse);
           if (!scoresResponse.ok) {
             const retryAfter = scoresResponse.status === 429 ? osuRetryAfterSeconds(scoresResponse) : null;
-            if (retryAfter) await env.OAUTH_KV.put(cooldownKey, String(Date.now() + retryAfter * 1000), { expirationTtl: retryAfter });
+            if (retryAfter) {
+              await env.OAUTH_KV.put(cooldownKey, String(Date.now() + retryAfter * 1000), { expirationTtl: retryAfter });
+              await setSyncLease(env, userId, type, retryAfter * 1000);
+            }
             return apiJson({ error: "osu_" + type + "_scores_failed", upstream_status: scoresResponse.status, retry_after: retryAfter, uploaded: uploaded.length, daily_uploaded: dailyUploaded }, scoresResponse.status === 401 ? 401 : scoresResponse.status === 429 ? 429 : 502);
           }
           const scores = await scoresResponse.json().catch(() => null);
@@ -791,20 +1044,23 @@ export default {
           if (score?.has_replay !== true || !score.id) { skipped.unavailable++; continue; }
           const scoreId = String(score.id), uploadedKey = "replay-uploaded:" + userId + ":" + mode + ":" + scoreId;
           if (await env.OAUTH_KV.get(uploadedKey)) { skipped.already_present++; continue; }
-          await waitForApiBudget();
           const replayHeaders = { ...userHeaders, accept: "application/octet-stream" };
-          let replayResponse = await fetch("https://osu.ppy.sh/api/v2/scores/" + encodeURIComponent(scoreId) + "/download", { headers: replayHeaders }); apiCalls++;
+          let replayResponse = await fetch("https://osu.ppy.sh/api/v2/scores/" + encodeURIComponent(scoreId) + "/download", { headers: replayHeaders, signal: AbortSignal.timeout(BINARY_FETCH_TIMEOUT_MS) }); apiCalls++;
+          await respectOsuBudget(replayResponse);
           if (replayResponse.status === 404) {
             await replayResponse.arrayBuffer().catch(() => new ArrayBuffer(0));
-            await waitForApiBudget();
-            replayResponse = await fetch("https://osu.ppy.sh/api/v2/scores/" + mode + "/" + encodeURIComponent(scoreId) + "/download", { headers: replayHeaders }); apiCalls++;
+            replayResponse = await fetch("https://osu.ppy.sh/api/v2/scores/" + mode + "/" + encodeURIComponent(scoreId) + "/download", { headers: replayHeaders, signal: AbortSignal.timeout(BINARY_FETCH_TIMEOUT_MS) }); apiCalls++;
+            await respectOsuBudget(replayResponse);
           }
           if (!replayResponse.ok) {
             if (replayResponse.status === 404) { skipped.unavailable++; continue; }
             queue.index--;
             await env.OAUTH_KV.put(queueKey, JSON.stringify(queue));
             const retryAfter = replayResponse.status === 429 ? osuRetryAfterSeconds(replayResponse) : null;
-            if (retryAfter) await env.OAUTH_KV.put(cooldownKey, String(Date.now() + retryAfter * 1000), { expirationTtl: retryAfter });
+            if (retryAfter) {
+              await env.OAUTH_KV.put(cooldownKey, String(Date.now() + retryAfter * 1000), { expirationTtl: retryAfter });
+              await setSyncLease(env, userId, type, retryAfter * 1000);
+            }
             return apiJson({ error: "osu_replay_download_failed", upstream_status: replayResponse.status, retry_after: retryAfter, uploaded: uploaded.length, daily_uploaded: dailyUploaded }, replayResponse.status === 401 ? 401 : replayResponse.status === 429 ? 429 : 502);
           }
           const raw = await replayResponse.arrayBuffer();
@@ -818,11 +1074,14 @@ export default {
           await env.OAUTH_KV.put(uploadedKey, JSON.stringify({ path: result.path, sha: result.sha, uploaded_at: new Date().toISOString() }));
           await env.OAUTH_KV.put(consentKey, JSON.stringify(consent));
           uploaded.push({ mode, file: fileName }); nextReplayNumber++; dailyUploaded++;
-          await env.OAUTH_KV.put(dailyKey, String(dailyUploaded));
         }
         if (queue.index >= queue.scores.length) { queue.offset += queue.scores.length; queue.scores = []; queue.index = 0; }
         await env.OAUTH_KV.put(queueKey, JSON.stringify(queue));
         if (queue.offset < target || queue.index < queue.scores.length) complete = false;
+      }
+      // One KV write per request instead of one per uploaded file.
+      if (dailyUploaded > Number(await env.OAUTH_KV.get(dailyKey) || 0)) {
+        await env.OAUTH_KV.put(dailyKey, String(dailyUploaded));
       }
       return apiJson({ ok: true, type, uploaded: uploaded.length, files: uploaded, skipped, api_calls: apiCalls, daily_uploaded: dailyUploaded, daily_limit: dailyLimit, batch_limit: batchLimit, mode_batch_limit: perModeLimit, active_modes: activeModes, complete, next_sync_at: nextDay.toISOString() });
     }
@@ -834,14 +1093,16 @@ export default {
       if (!match) return apiJson({ error: "missing_bearer_token" }, 401);
       const mode = validMode(url.searchParams.get("mode") || "osu");
       if (!mode) return apiJson({ error: "invalid_mode" }, 400);
-      const response = await fetch("https://osu.ppy.sh/api/v2/me/" + mode, {
-        headers: { accept: "application/json", authorization: "Bearer " + match[1] },
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        return apiJson({ error: payload.error || "osu_profile_request_failed", status: response.status }, response.status === 401 ? 401 : 502);
+      try {
+        const payload = await cachedTokenProfile(match[1], mode, {
+          accept: "application/json",
+          authorization: "Bearer " + match[1],
+        });
+        return apiJson(payload);
+      } catch (error) {
+        const status = Number(error?.status) || 502;
+        return apiJson({ error: error?.message || "osu_profile_request_failed", status }, status);
       }
-      return apiJson(payload);
     }
 
     // Public profile lookup used by the manual username/ID search.
@@ -851,21 +1112,37 @@ export default {
       const mode = validMode(url.searchParams.get("mode") || "osu");
       if (!mode) return apiJson({ error: "invalid_mode" }, 400);
       if (!user || user.length > 80) return apiJson({ error: "invalid_user" }, 400);
-      let token;
-      try { token = await getPublicApiToken(env); }
-      catch (error) { return apiJson({ error: error.message || "osu_api_unavailable" }, 503); }
-      const response = await fetch("https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(user) + "/" + mode, {
-        headers: { accept: "application/json", authorization: "Bearer " + token },
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        return apiJson({ error: payload.error || "osu_profile_not_found", status: response.status }, response.status === 404 ? 404 : 502);
+      try {
+        const profile = await cachedUpstreamJson("osu-user-profile:" + encodeURIComponent(user) + ":" + mode, async () => {
+          let token;
+          try { token = await getPublicApiToken(env); }
+          catch (error) {
+            const failure = new Error(error?.message || "osu_api_unavailable");
+            failure.status = 503;
+            throw failure;
+          }
+          const response = await fetch("https://osu.ppy.sh/api/v2/users/" + encodeURIComponent(user) + "/" + mode, {
+            headers: { accept: "application/json", authorization: "Bearer " + token },
+            signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS),
+          });
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok || !payload.id) {
+            const failure = new Error(payload.error || "osu_profile_not_found");
+            failure.status = response.status === 404 ? 404 : 502;
+            throw failure;
+          }
+          return payload;
+        }, 60);
+        return apiJson(profile);
+      } catch (error) {
+        const status = Number(error?.status) || 503;
+        return apiJson({ error: error?.message || "osu_profile_not_found", status }, status);
       }
-      return apiJson(payload);
     }
 
     // Safe configuration diagnostics: never return credential values.
     if (url.pathname === "/oauth/config-check" && request.method === "GET") {
+      if (!requireAdmin(request, env)) return apiJson({ error: "unauthorized" }, 401);
       const clientId = typeof env.OSU_CLIENT_ID === "string" ? env.OSU_CLIENT_ID.trim() : "";
       const redirectUri = typeof env.OAUTH_REDIRECT_URI === "string" ? env.OAUTH_REDIRECT_URI.trim() : "";
       return json({
@@ -882,6 +1159,7 @@ export default {
     // Safe OAuth diagnostics: show the exact non-secret authorization parameters without redirecting.
     // This helps distinguish a Worker/KV problem from osu!'s OAuth client configuration.
     if (url.pathname === "/oauth/diagnostics" && request.method === "GET") {
+      if (!requireAdmin(request, env)) return apiJson({ error: "unauthorized" }, 401);
       const clientId = typeof env.OSU_CLIENT_ID === "string" ? env.OSU_CLIENT_ID.trim() : "";
       const redirectUri = typeof env.OAUTH_REDIRECT_URI === "string" ? env.OAUTH_REDIRECT_URI.trim() : "";
       const expectedRedirectUri = new URL(request.url).origin + "/oauth/callback";
@@ -1017,6 +1295,7 @@ export default {
     const googleRedirectUri = () => new URL("/oauth/google/callback", request.url).toString();
 
     if (url.pathname === "/oauth/google/config-check" && request.method === "GET") {
+      if (!requireAdmin(request, env)) return apiJson({ error: "unauthorized" }, 401);
       return apiJson({
         service: "osu-daily-tracker-oauth",
         client_id_present: Boolean(String(env.GOOGLE_CLIENT_ID || "").trim()),
@@ -1031,6 +1310,7 @@ export default {
     // invalid_grant => client/secret and endpoint are fine; invalid_client => bad secret;
     // 403/429 with a location message => Google blocks the Worker's egress region.
     if (url.pathname === "/oauth/google/token-check" && request.method === "GET") {
+      if (!requireAdmin(request, env)) return apiJson({ error: "unauthorized" }, 401);
       const clientId = String(env.GOOGLE_CLIENT_ID || "").trim();
       const clientSecret = String(env.GOOGLE_CLIENT_SECRET || "").trim();
       if (!clientId || !clientSecret) return apiJson({ error: "not_configured" }, 503);
@@ -1373,35 +1653,37 @@ export default {
       const roomId = decodeURIComponent(chatMatch[1]);
       const rooms = await chatRoomList(user.sub);
       if (!rooms.some(room => room.id === roomId)) return apiJson({ error: "forbidden" }, 403);
-      // KV mirror is authoritative for the transcript: it is not affected by
-      // Durable Object eviction/restarts and survives any code deployment.
-      const rawHistory = await env.OAUTH_KV.get("chat:messages:" + roomId);
-      let mirrored = [];
-      try { mirrored = rawHistory ? JSON.parse(rawHistory) : []; } catch { mirrored = []; }
-      if (Array.isArray(mirrored) && mirrored.length) {
-        const merged = new Map();
-        for (const item of mirrored) if (item?.id) merged.set(item.id, item);
-        try {
-          const probe = await chatRoomStub(roomId).fetch(new Request("https://chat-room/info?room=" + encodeURIComponent(roomId), { headers: { "x-chat-sub": user.sub, "x-chat-room": roomId } }));
-          const info = await probe.json().catch(() => ({}));
-          if (info?.count && info.count > merged.size) {
-            const target = new URL("https://chat-room/history");
-            target.searchParams.set("room", roomId);
-            target.searchParams.set("sub", user.sub);
-            for (const [key, value] of url.searchParams) target.searchParams.set(key, value);
-            const response = await chatRoomStub(roomId).fetch(new Request(target.toString(), { headers: { "x-chat-sub": user.sub, "x-chat-room": roomId } }));
-            const data = await response.json().catch(() => ({}));
-            for (const item of data.messages || []) if (item?.id) merged.set(item.id, item);
-          }
-        } catch { /* DO is optional for history as long as KV mirror exists */ }
-        const items = [...merged.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).slice(-300);
-        return apiJson({ messages: items, members: [], source: "kv" });
-      }
+      const limitRaw = Number.parseInt(url.searchParams.get("limit") || "300", 10);
+      const limit = Number.isFinite(limitRaw) ? Math.min(300, Math.max(1, limitRaw)) : 300;
+      const before = Number.parseInt(url.searchParams.get("before") || "0", 10) || 0;
+      // The room's Durable Object holds the authoritative SQLite transcript.
+      // KV per-message keys are only consulted if that object is unavailable.
       const target = new URL("https://chat-room/history");
       target.searchParams.set("room", roomId);
       target.searchParams.set("sub", user.sub);
-      for (const [key, value] of url.searchParams) target.searchParams.set(key, value);
-      return chatRoomStub(roomId).fetch(new Request(target.toString(), { headers: { "x-chat-sub": user.sub, "x-chat-room": roomId } }));
+      target.searchParams.set("limit", String(limit));
+      if (before) target.searchParams.set("before", String(before));
+      try {
+        const response = await chatRoomStub(roomId).fetch(new Request(target.toString(), {
+          headers: { "x-chat-sub": user.sub, "x-chat-room": roomId },
+        }));
+        if (response.ok) {
+          const data = await response.json().catch(() => ({}));
+          if (Array.isArray(data.messages)) {
+            return apiJson({ messages: data.messages.slice(-limit), members: data.members || [], source: "do" });
+          }
+        }
+      } catch { /* fall back to the KV backup */ }
+      let messages = await readKvMessageHistory(env, roomId, before, limit);
+      if (!messages.length && !before) {
+        // Last resort for installations that still have a legacy transcript blob.
+        const raw = await env.OAUTH_KV.get("chat:messages:" + roomId);
+        try {
+          const legacy = raw ? JSON.parse(raw) : [];
+          if (Array.isArray(legacy)) messages = legacy.slice(-limit);
+        } catch { /* ignore a corrupt legacy blob */ }
+      }
+      return apiJson({ messages, members: [], source: "kv" });
     }
 
     if (url.pathname === "/api/chat/ws-ticket" && request.method === "GET") {
@@ -1442,11 +1724,35 @@ export default {
       const match = (request.headers.get("authorization") || "").match(/^Bearer\s+(.+)$/i);
       return match ? match[1].trim() : "";
     };
+    const coopBotStub = () => env.COOP_BOT.get(env.COOP_BOT.idFromName("bot"));
     const coopRoomList = async () => {
+      try {
+        const response = await coopBotStub().fetch(new Request("https://coop-bot/list"));
+        const data = await response.json().catch(() => ({}));
+        if (response.ok && Array.isArray(data.rooms)) return data.rooms.slice(0, 50);
+      } catch { /* fall back to the legacy KV mirror */ }
       const raw = await env.OAUTH_KV.get("coop:rooms");
       let rooms = [];
       try { rooms = raw ? JSON.parse(raw) : []; } catch {}
       return Array.isArray(rooms) ? rooms.slice(0, 50) : [];
+    };
+    const coopAddRoom = async (room, ctx) => {
+      try {
+        await coopBotStub().fetch(new Request("https://coop-bot/add", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ room }),
+        }));
+      } catch {
+        // The room is still readable by id; retry the list registration once
+        // after the request is returned so a transient DO failure is harmless.
+        ctx?.waitUntil?.(new Promise(resolve => setTimeout(resolve, 1000)).then(() => coopAddRoom(room)));
+      }
+    };
+    const coopRemoveRoom = async (id) => {
+      try { await coopBotStub().fetch(new Request("https://coop-bot/remove?id=" + encodeURIComponent(String(id)))); }
+      catch { /* best effort: the DO list is self-healing on the next migration */ }
+      await env.OAUTH_KV.delete("coop:room:" + id);
     };
 
     const osuPublicToken = async () => {
@@ -1646,9 +1952,7 @@ export default {
         if (!/not a referee/i.test(text)) return apiJson({ error: "coop_close_failed", details: text.slice(0, 200) }, 502);
         note = "Комната создана другим аккаунтом, поэтому бот не смог её закрыть; она убрана из списка.";
       }
-      const rooms = (await coopRoomList()).filter(room => String(room?.id) !== closeRoomMatch[1]);
-      await env.OAUTH_KV.put("coop:rooms", JSON.stringify(rooms.slice(0, 50)));
-      await env.OAUTH_KV.delete("coop:room:" + closeRoomMatch[1]);
+      await coopRemoveRoom(closeRoomMatch[1]);
       return apiJson({ ok: true, note });
     }
 
@@ -1670,6 +1974,7 @@ export default {
     }
 
     if (url.pathname === "/api/coop/auto-debug" && request.method === "GET") {
+      if (!requireAdmin(request, env)) return apiJson({ error: "unauthorized" }, 401);
       const roomId = String(url.searchParams.get("room") || "").replace(/[^0-9]/g, "");
       const token = await botOsuToken();
       if (!token) return apiJson({ error: "bot_session_required" }, 503);
@@ -1682,6 +1987,7 @@ export default {
     }
 
     if (url.pathname === "/api/coop/chat-debug" && request.method === "GET") {
+      if (!requireAdmin(request, env)) return apiJson({ error: "unauthorized" }, 401);
       const roomId = String(url.searchParams.get("room") || "").replace(/[^0-9]/g, "");
       const raw = roomId ? await env.OAUTH_KV.get("coop:room:" + roomId) : null;
       let room = null;
@@ -1745,9 +2051,7 @@ export default {
             return apiJson({ error: "room_name_exists", details: "Комната с таким названием уже идёт. Закрой её в lazer или придумай другое название." }, 409);
           }
           try { await invokeReferee(token, "CloseRoom", [Number(duplicate.id)]); } catch { /* not ours to close */ }
-          const remaining = knownRooms.filter(room => String(room?.id) !== String(duplicate.id));
-          await env.OAUTH_KV.put("coop:rooms", JSON.stringify(remaining.slice(0, 50)));
-          await env.OAUTH_KV.delete("coop:room:" + duplicate.id);
+          await coopRemoveRoom(duplicate.id);
         }
       } catch { /* name check is best-effort */ }
       try {
@@ -1774,98 +2078,9 @@ export default {
             usedVariant = variant.label;
             if (ctx?.waitUntil) {
               ctx.waitUntil(created.keepAlive);
-              const roomIdForAutoStart = Number(created.result?.room_id || 0);
-              ctx.waitUntil((async () => {
-                let countdownStarted = false;
-                let countdownTicks = 0;
-                for (let tick = 0; tick < 300; tick++) {
-                  await new Promise(resolve => setTimeout(resolve, 2000));
-                  try {
-                    const info = await created.call("JoinRoom", [roomIdForAutoStart]);
-                    const players = Array.isArray(info?.players) ? info.players : [];
-                    const allReady = players.length > 0 && players.every(player => String(player?.status || "").toLowerCase() === "ready");
-                    if (allReady && !countdownStarted) {
-                      await created.call("StartMatch", [roomIdForAutoStart, { countdown: 10 }]);
-                      countdownStarted = true;
-                      countdownTicks = 0;
-                    } else if (!allReady && countdownStarted) {
-                      try { await created.call("StopMatchCountdown", [roomIdForAutoStart]); } catch {}
-                      countdownStarted = false;
-                    } else if (countdownStarted && ++countdownTicks >= 5) {
-                      break;
-                    }
-                  } catch { /* keep polling */ }
-                }
-              })());
-              const roomIdForChat = Number(created.result?.room_id || 0);
-              const channelIdForChat = Number(created.result?.chat_channel_id || 0);
-              if (channelIdForChat) ctx.waitUntil((async () => {
-                try {
-                  const joinToken = await botOsuToken();
-                  const me = await fetch("https://osu.ppy.sh/api/v2/me", { headers: { Authorization: "Bearer " + joinToken, Accept: "application/json" } });
-                  const profile = await me.json().catch(() => ({}));
-                  if (profile?.id) await fetch("https://osu.ppy.sh/api/v2/chat/channels/" + channelIdForChat + "/users/" + profile.id, { method: "PUT", headers: { Authorization: "Bearer " + joinToken, Accept: "application/json" } });
-                } catch {}
-                let lastId = 0;
-                for (let tick = 0; tick < 300; tick++) {
-                  await new Promise(resolve => setTimeout(resolve, 2000));
-                  try {
-                    const chatToken = await botOsuToken();
-                    const response = await fetch("https://osu.ppy.sh/api/v2/chat/channels/" + channelIdForChat + "/messages?limit=20", { headers: { Authorization: "Bearer " + chatToken, Accept: "application/json" } });
-                    if (!response.ok) continue;
-                    const payload = await response.json();
-                    const messages = Array.isArray(payload) ? payload : (payload.messages || []);
-                    for (const message of messages) {
-                      const messageId = Number(message?.message_id || message?.id || 0);
-                      if (messageId <= lastId) continue;
-                      lastId = Math.max(lastId, messageId);
-                      const text = String(message?.content || message?.message || "").trim();
-                      if (!/^@bot\s/i.test(text)) continue;
-                      const parts = text.replace(/^@bot\s+/i, "").trim().split(/\s+/);
-                      const command = "!" + parts[0].toLowerCase();
-                      const argument = parts[1] || "";
-                      let reply = "";
-                      try {
-                        if (command === "!help") reply = "Команды: @bot start, @bot map <beatmap_id>, @bot dt, @bot ht, @bot close";
-                        else if (command === "!start") {
-                          await invokeReferee(chatToken, "StartMatch", [roomIdForChat, {}]);
-                          reply = "Матч запущен.";
-                        } else if (command === "!map" && Number(argument)) {
-                          await invokeReferee(chatToken, "EditCurrentPlaylistItem", [roomIdForChat, { beatmap_id: Number(argument), ruleset_id: Number(rulesetId) || 3 }]);
-                          reply = "Карта сменена.";
-                        } else if (command === "!dt") {
-                          await invokeReferee(chatToken, "EditCurrentPlaylistItem", [roomIdForChat, {
-                            required_mods: [{ acronym: "DT" }],
-                            freestyle: true,
-                          }]);
-                          reply = "DT включён.";
-                        } else if (command === "!ht") {
-                          await invokeReferee(chatToken, "EditCurrentPlaylistItem", [roomIdForChat, {
-                            required_mods: [{ acronym: "HT" }],
-                            freestyle: true,
-                          }]);
-                          reply = "HT включён.";
-                        } else if (command === "!close") {
-                          await invokeReferee(chatToken, "CloseRoom", [roomIdForChat]);
-                          reply = "Комната закрыта.";
-                        } else reply = "Неизвестная команда. Напиши !help";
-                      } catch (error) {
-                        reply = "Ошибка: " + String(error?.message || error).slice(0, 120);
-                      }
-                      let replyStatus = 0;
-                      if (reply) {
-                        const sent = await fetch("https://osu.ppy.sh/api/v2/chat/channels/" + channelIdForChat + "/messages", {
-                          method: "POST",
-                          headers: { Authorization: "Bearer " + chatToken, "Content-Type": "application/json", Accept: "application/json" },
-                          body: JSON.stringify({ message: reply }),
-                        });
-                        replyStatus = sent.status;
-                      }
-                      try { await env.OAUTH_KV.put("coop:chat-log:" + roomIdForChat, JSON.stringify({ lastId, command, reply, replyStatus, at: Date.now() }), { expirationTtl: 3600 }); } catch {}
-                    }
-                  } catch { /* keep polling */ }
-                }
-              })());
+              // Auto-start and @bot chat commands are owned by the COOP_BOT
+              // Durable Object (alarm every 10 s). Spawning per-room polling
+              // loops here duplicated every request once the room list grew.
             }
             break;
           } catch (error) {
@@ -1886,14 +2101,10 @@ export default {
           host: payload?.host || null,
           osuLink: "osu://room/" + roomId,
         };
-        const rooms = await coopRoomList();
-        rooms.unshift(room);
-        await env.OAUTH_KV.put("coop:rooms", JSON.stringify(rooms.slice(0, 50)));
+        await coopAddRoom(room, ctx);
         await env.OAUTH_KV.put("coop:room:" + roomId, JSON.stringify(room), { expirationTtl: 60 * 60 * 24 * 7 });
-        try {
-          const botStub = env.COOP_BOT.get(env.COOP_BOT.idFromName("bot"));
-          await botStub.fetch(new Request("https://coop-bot/start"));
-        } catch { /* cron fallback remains active */ }
+        try { await coopBotStub().fetch(new Request("https://coop-bot/start")); }
+        catch { /* cron fallback remains active */ }
         return apiJson({ ok: true, room, usedVariant });
       } catch (error) {
         return apiJson({ error: "referee_hub_failed", details: String(error?.message || error).slice(0, 200) }, 502);
@@ -1972,83 +2183,6 @@ export default {
       const botStub = env.COOP_BOT.get(env.COOP_BOT.idFromName("bot"));
       await botStub.fetch(new Request("https://coop-bot/start"));
     } catch {}
-    const raw = await env.OAUTH_KV.get("coop:bot-session");
-    if (!raw) return;
-    let session;
-    try { session = JSON.parse(raw); } catch { return; }
-    let token = String(session?.accessToken || "");
-    if (!token || (session.expiresAt && session.expiresAt < Date.now() + 30000)) {
-      const clientId = String(env.OSU_CLIENT_ID || "").trim(), clientSecret = String(env.OSU_CLIENT_SECRET || "").trim();
-      if (!clientId || !clientSecret || !session?.refreshToken) return;
-      const response = await fetch("https://osu.ppy.sh/oauth/token", {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-        body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, grant_type: "refresh_token", refresh_token: session.refreshToken }),
-      });
-      if (!response.ok) return;
-      const tokens = await response.json();
-      token = String(tokens.access_token || "");
-      if (!token) return;
-      await env.OAUTH_KV.put("coop:bot-session", JSON.stringify({ ...session, accessToken: token, refreshToken: tokens.refresh_token || session.refreshToken, expiresAt: Date.now() + Number(tokens.expires_in || 0) * 1000 }));
-    }
-    const roomsRaw = await env.OAUTH_KV.get("coop:rooms");
-    let rooms = [];
-    try { rooms = roomsRaw ? JSON.parse(roomsRaw) : []; } catch {}
-    for (const room of rooms.slice(0, 50)) {
-      const roomId = Number(room?.id || 0), channelId = Number(room?.chatChannelId || 0);
-      if (!roomId) continue;
-      try {
-        const info = await invokeReferee(token, "JoinRoom", [roomId]);
-        const players = Array.isArray(info?.players) ? info.players : [];
-        const allReady = players.length > 0 && players.every(player => String(player?.status || "").toLowerCase() === "ready");
-        const alreadyStarted = await env.OAUTH_KV.get("coop:started:" + roomId);
-        if (allReady && !alreadyStarted) {
-          await invokeReferee(token, "StartMatch", [roomId, { countdown: 10 }]);
-          await env.OAUTH_KV.put("coop:started:" + roomId, "1", { expirationTtl: 3600 });
-        }
-      } catch { /* room may be closed */ }
-      if (!channelId) continue;
-      try {
-        // Joining the room also re-adds the bot to its chat channel for this run.
-        await invokeReferee(token, "JoinRoom", [roomId]);
-      } catch {}
-      try {
-        const response = await fetch("https://osu.ppy.sh/api/v2/chat/channels/" + channelId + "/messages?limit=10", { headers: { Authorization: "Bearer " + token, Accept: "application/json" } });
-        if (!response.ok) continue;
-        const payload = await response.json();
-        const messages = Array.isArray(payload) ? payload : (payload.messages || []);
-        const lastRaw = await env.OAUTH_KV.get("coop:chat-last:" + roomId);
-        let lastId = Number(lastRaw || 0) || 0;
-        for (const message of messages) {
-          const id = Number(message?.message_id || message?.id || 0);
-          if (id <= lastId) continue;
-          lastId = Math.max(lastId, id);
-          const text = String(message?.content || message?.message || "").trim();
-          if (!/^@bot\s/i.test(text)) continue;
-          const parts = text.replace(/^@bot\s+/i, "").trim().split(/\s+/);
-          const command = "!" + parts[0].toLowerCase(), argument = parts[1] || "";
-          let reply = "";
-          try {
-            if (command === "!help") reply = "Команды: @bot start, @bot map <beatmap_id>, @bot dt, @bot ht, @bot close";
-            else if (command === "!start") { await invokeReferee(token, "StartMatch", [roomId, {}]); reply = "Матч запущен."; }
-            else if (command === "!dt") { await invokeReferee(token, "EditCurrentPlaylistItem", [roomId, { required_mods: [{ acronym: "DT" }], freestyle: true }]); reply = "DT включён."; }
-            else if (command === "!ht") { await invokeReferee(token, "EditCurrentPlaylistItem", [roomId, { required_mods: [{ acronym: "HT" }], freestyle: true }]); reply = "HT включён."; }
-            else if (command === "!map" && Number(argument)) { await invokeReferee(token, "EditCurrentPlaylistItem", [roomId, { beatmap_id: Number(argument), ruleset_id: Number(room?.rulesetId || 3) }]); reply = "Карта сменена."; }
-            else if (command === "!close") { await invokeReferee(token, "CloseRoom", [roomId]); reply = "Комната закрыта."; }
-            else reply = "Неизвестная команда. Напиши @bot help";
-          } catch (error) { reply = "Ошибка: " + String(error?.message || error).slice(0, 120); }
-          if (reply) {
-            try {
-              const pm = await fetch("https://osu.ppy.sh/api/v2/chat/channels", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ target_id: Number(message?.sender_id || message?.user_id || 0) }) });
-              const pmData = await pm.json().catch(() => ({}));
-              const pmChannel = Number(pmData?.channel_id || 0);
-              if (pmChannel) await fetch("https://osu.ppy.sh/api/v2/chat/channels/" + pmChannel + "/messages", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ message: reply }) });
-            } catch {}
-          }
-          try { await env.OAUTH_KV.put("coop:chat-log:" + roomId, JSON.stringify({ command, reply, at: Date.now() }), { expirationTtl: 3600 }); } catch {}
-        }
-        await env.OAUTH_KV.put("coop:chat-last:" + roomId, String(lastId), { expirationTtl: 86400 });
-      } catch { /* keep going */ }
-    }
+
   },
 };
