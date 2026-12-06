@@ -117,7 +117,7 @@ html{scrollbar-color:var(--line) var(--card-bg);scrollbar-width:thin}
 <div class="foot">osu! Daily Tracker · 4.17.19</div>
 </main>
 <script src="./native-bridge.bundle.js"></script>
-<script>window.addEventListener("DOMContentLoaded",()=>{if(window.NativeLogs?.start)window.NativeLogs.start().catch(error=>console.error("Не удалось создать папку логов:",error));});</script>
+<script>window.addEventListener("DOMContentLoaded",()=>{if((window.Capacitor?.isNativePlatform?.()||window.IsDesktopApp===true)&&window.NativeLogs?.start)window.NativeLogs.start().catch(()=>{});});</script>
 <script>
 const API_BASE='https://osu-daily-tracker-oauth.anton4ik837.workers.dev';
 const STORAGE_KEY='osu-daily-tracker-profile';
