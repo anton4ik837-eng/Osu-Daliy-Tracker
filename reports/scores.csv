@@ -1,6 +1,5 @@
 id,kind,ended_at,beatmap_id,title,pp,accuracy,combo,rank,mods,misses
 8028788179,best,2026-12-06T15:21:01Z,4890556,Bubblegum Bitch (Nightcore & Cut Ver.),211.62,0.9867256637168141,177,A,NM,0
-8034650167,best,2026-12-07T14:49:10Z,5440869,hate the way you love me (nightcore & cut ver.),145.837,0.9407407407407408,341,A,NM,0
 5072088024,best,2026-09-02T16:35:48Z,5546757,overture,100.965,0.9586894586894587,244,S,DT,0
 7415662359,best,2026-09-05T12:44:41Z,5771038,Rockefeller Street (New Nightcore) [#Rockefellerstreet Remix] (Cut Ver.),101.531,0.9680851063829787,313,A,NM,0
 7436004594,best,2026-09-08T12:25:13Z,1613232,Make a Move (Speed Up Ver.),110.345,0.9767932489451476,230,A,NM,0
@@ -734,6 +733,7 @@ id,kind,ended_at,beatmap_id,title,pp,accuracy,combo,rank,mods,misses
 8034629146,recent,2026-12-07T14:45:23Z,5518249,Die A Million Times (Nightcore & Cut Ver.),104.189,0.9333333333333333,151,A,NM,0
 8034635201,recent,2026-12-07T14:46:28Z,5273344,Black Widow (Whippa Hardstyle Remix) (Sped Up & Cut Ver.),135.426,0.9555555555555556,141,A,NM,0
 8034642152,recent,2026-12-07T14:47:44Z,5336546,Sunshine (Nightcore & Cut Ver.),,0.7344877344877345,79,F,HR,0
+8034650167,best,2026-12-07T14:49:10Z,5440869,hate the way you love me (nightcore & cut ver.),145.837,0.9407407407407408,341,A,NM,0
 8034670263,recent,2026-12-07T14:52:48Z,5204969,burbank house,108.892,0.9120218579234972,185,B,NM,0
 8034686786,recent,2026-12-07T14:55:47Z,5398240,Til Death (Technoposse Remix Edit) (Nightcore & Cut Ver.),118.53,0.9058493589743589,184,B,NM,0
 8034700322,recent,2026-12-07T14:58:14Z,3216140,In The Night (feat. Sullivan King) (Cut Ver.),101.866,0.8938520653218059,161,B,NM,0
@@ -753,3 +753,6 @@ id,kind,ended_at,beatmap_id,title,pp,accuracy,combo,rank,mods,misses
 8035003630,recent,2026-12-07T15:53:04Z,4689736,My Time,,0.6701977401129944,144,F,NM,0
 8035018146,best,2026-12-07T15:55:39Z,2129143,AaAaAaAAaAaAAa,128.511,0.8888888888888888,156,B,NM,0
 8035024289,recent,2026-12-07T15:56:44Z,5665145,BANG BANG BANG - Chainsaw Man Song (ft. starxrayne & JamsDX ) (Short Ver.),,0.6055555555555555,45,F,NM,0
+8039516814,recent,2026-12-08T11:01:46Z,1428949,#sawg (Wan Bushi Remix),,0.6928921568627451,65,F,NM,0
+8039522576,recent,2026-12-08T11:03:21Z,5437021,Lucky (Nightcore & Cut Ver.),,0.86,84,F,NM,0
+8039524427,recent,2026-12-08T11:03:50Z,5444904,Lucky (Nightcore & Cut Ver.),,0.6504065040650406,22,F,DT,0
